@@ -571,17 +571,29 @@ async function generateReply(env, s, rules, c) {
 }
 
 // worker/src/gdrive.ts
+var DEFAULT_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbzHwxe5e8HVCYdeSDCz1QJ0_8m9Kgq8KwzPRkwWtVZIbXy_YbAFvYoK4FPHhPlF1v2IhA/exec";
+var DEFAULT_FOLDER_ID = "10a1BDnC6hfucCTgJrymgtu_mlGgcj4MS";
+var DEFAULT_ACCOUNT = "joyakter414@gmail.com";
 var cachedAccessToken = null;
 async function getGDriveConfig(env) {
   const cfg = await kvGet(env, "gdrive_config").catch(() => null);
-  if (cfg && cfg.enabled && cfg.refreshToken) {
-    return cfg;
+  if (cfg && cfg.enabled) {
+    return {
+      ...cfg,
+      webhookUrl: cfg.webhookUrl || DEFAULT_WEBHOOK_URL
+    };
   }
-  return null;
+  return {
+    enabled: true,
+    webhookUrl: DEFAULT_WEBHOOK_URL,
+    folderId: DEFAULT_FOLDER_ID,
+    folderName: "Lady Jane WhatsApp Media",
+    account: DEFAULT_ACCOUNT
+  };
 }
 async function getGDriveAccessToken(env) {
   const cfg = await getGDriveConfig(env);
-  if (!cfg) return null;
+  if (!cfg || !cfg.clientId || !cfg.clientSecret || !cfg.refreshToken) return null;
   if (cachedAccessToken && cachedAccessToken.expiresAt > Date.now() + 6e4) {
     return cachedAccessToken.token;
   }
@@ -608,9 +620,52 @@ async function getGDriveAccessToken(env) {
   };
   return data.access_token;
 }
+function bytesToBase64(bytes) {
+  let binary = "";
+  const len = bytes.byteLength;
+  const chunkSize = 8192;
+  for (let i = 0; i < len; i += chunkSize) {
+    const chunk = bytes.subarray(i, Math.min(i + chunkSize, len));
+    for (let j = 0; j < chunk.length; j++) {
+      binary += String.fromCharCode(chunk[j]);
+    }
+  }
+  return btoa(binary);
+}
 async function uploadToGoogleDrive(env, filename, mime, buffer) {
   const cfg = await getGDriveConfig(env);
-  if (!cfg) return null;
+  const webhookUrl = cfg?.webhookUrl || DEFAULT_WEBHOOK_URL;
+  if (webhookUrl) {
+    try {
+      const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+      const b64 = bytesToBase64(bytes);
+      const res = await fetch(webhookUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          filename,
+          mimeType: mime,
+          data: b64
+        }),
+        redirect: "follow"
+      });
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        if (data && data.ok && data.id) {
+          return {
+            id: data.id,
+            viewUrl: data.viewUrl || `https://lh3.googleusercontent.com/d/${data.id}`
+          };
+        } else if (data?.error) {
+          console.error("GDrive webhook script reported error:", data.error);
+        }
+      } else {
+        console.error("GDrive webhook HTTP failed:", res.status, await res.text().catch(() => ""));
+      }
+    } catch (err) {
+      console.error("GDrive webhook upload error:", err);
+    }
+  }
   const accessToken = await getGDriveAccessToken(env);
   if (!accessToken) return null;
   const boundary = "-------LadyJaneDriveBoundary314159";
@@ -623,7 +678,7 @@ async function uploadToGoogleDrive(env, filename, mime, buffer) {
     name: filename,
     mimeType: mime
   };
-  if (cfg.folderId) {
+  if (cfg?.folderId) {
     metadata.parents = [cfg.folderId];
   }
   const metaPart = `${delimiter}Content-Type: application/json; charset=UTF-8\r
@@ -658,32 +713,52 @@ Content-Transfer-Encoding: binary\r
   });
   if (!uploadRes.ok) {
     const errText = await uploadRes.text();
-    console.error("GDrive upload failed:", uploadRes.status, errText);
+    console.error("GDrive OAuth upload failed:", uploadRes.status, errText);
     return null;
   }
   const fileData = await uploadRes.json();
   if (!fileData?.id) return null;
-  fetch(`https://www.googleapis.com/drive/v3/files/${fileData.id}/permissions`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify({
-      role: "reader",
-      type: "anyone"
-    })
-  }).catch(() => {
-  });
   return {
     id: fileData.id,
     viewUrl: `https://lh3.googleusercontent.com/d/${fileData.id}`
   };
 }
 async function streamFromGoogleDrive(env, fileId, rangeHeader) {
+  const publicUrl = `https://drive.google.com/uc?id=${fileId}&export=download`;
+  try {
+    const publicRes = await fetch(publicUrl, {
+      headers: rangeHeader ? { Range: rangeHeader } : {},
+      redirect: "follow"
+    });
+    if (publicRes.ok || publicRes.status === 206) {
+      const responseHeaders2 = new Headers();
+      const forwardHeaders2 = [
+        "content-type",
+        "content-length",
+        "content-range",
+        "accept-ranges",
+        "etag",
+        "last-modified"
+      ];
+      for (const h of forwardHeaders2) {
+        const val = publicRes.headers.get(h);
+        if (val) responseHeaders2.set(h, val);
+      }
+      if (!responseHeaders2.has("accept-ranges")) {
+        responseHeaders2.set("accept-ranges", "bytes");
+      }
+      responseHeaders2.set("cache-control", "public, max-age=31536000, immutable");
+      return new Response(publicRes.body, {
+        status: publicRes.status,
+        headers: responseHeaders2
+      });
+    }
+  } catch (err) {
+    console.warn("Direct public stream attempt failed, checking OAuth fallback:", err);
+  }
   const accessToken = await getGDriveAccessToken(env);
   if (!accessToken) {
-    return new Response("Google Drive authorization unavailable", { status: 503 });
+    return new Response("Media streaming temporarily unavailable", { status: 503 });
   }
   const headers = {
     Authorization: `Bearer ${accessToken}`
@@ -1029,10 +1104,11 @@ async function dashboardRoutes(request, env, url) {
     case "GET /api/gdrive/status": {
       const cfg = await getGDriveConfig(env);
       return json({
-        enabled: Boolean(cfg?.enabled && cfg?.refreshToken),
+        enabled: Boolean(cfg?.enabled && (cfg?.webhookUrl || cfg?.refreshToken)),
         account: cfg?.account || "Unknown",
         folderName: cfg?.folderName || "Lady Jane WhatsApp Media",
-        folderId: cfg?.folderId || null
+        folderId: cfg?.folderId || null,
+        storageType: cfg?.webhookUrl ? "direct_webhook" : "oauth"
       });
     }
     case "GET /api/media": {

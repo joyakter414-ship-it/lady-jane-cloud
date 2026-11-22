@@ -348,10 +348,11 @@ async function dashboardRoutes(request: Request, env: AppEnv, url: URL): Promise
     case "GET /api/gdrive/status": {
       const cfg = await getGDriveConfig(env);
       return json({
-        enabled: Boolean(cfg?.enabled && cfg?.refreshToken),
+        enabled: Boolean(cfg?.enabled && (cfg?.webhookUrl || cfg?.refreshToken)),
         account: cfg?.account || "Unknown",
         folderName: cfg?.folderName || "Lady Jane WhatsApp Media",
         folderId: cfg?.folderId || null,
+        storageType: cfg?.webhookUrl ? "direct_webhook" : "oauth",
       });
     }
     case "GET /api/media": {

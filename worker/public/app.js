@@ -48,8 +48,12 @@ $("#login-form").addEventListener("submit", async (e) => {
   try {
     await enterApp();
     localStorage.setItem("lj_password", password);
-  } catch {
-    $("#login-error").textContent = "That password is not recognised.";
+  } catch (err) {
+    if (err && err.message && (err.message.includes("limit") || err.message.includes("D1_ERROR"))) {
+      $("#login-error").textContent = "Cloudflare D1 daily read limit reached. It resets automatically at midnight UTC (6:00 AM BD).";
+    } else {
+      $("#login-error").textContent = "That password is not recognised.";
+    }
   }
 });
 $("#logout").addEventListener("click", signOut);
@@ -65,13 +69,13 @@ async function enterApp() {
     if (!$("#tab-chats").classList.contains("hidden")) {
       loadChats().catch(() => {});
       if (currentChat) {
-        api("GET", `/api/messages?chat=${encodeURIComponent(currentChat.chat_id)}`).then(({ messages }) => {
+        api("GET", `/api/messages?chat=${encodeURIComponent(currentChat.chat_id)}&limit=100`).then(({ messages }) => {
           const log = $("#conv-log");
           renderConversationMessages(log, messages, false);
         }).catch(() => {});
       }
     }
-  }, 3500);
+  }, 10000);
 }
 
 // ─── Tabs ────────────────────────────────────────────────────────────────────
