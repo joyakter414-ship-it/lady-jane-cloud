@@ -1034,7 +1034,7 @@ async function dashboardRoutes(request, env, url) {
       if (!env.GITHUB_PAT) {
         return json({ error: "GITHUB_PAT secret is not configured" }, 400);
       }
-      const repo = env.GITHUB_REPO || "joyakter414-ship-it/lady-jane";
+      const repo = env.GITHUB_REPO || "joyakter414-ship-it/lady-jane-cloud";
       try {
         const ghRes = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/gateway.yml/dispatches`, {
           method: "POST",
@@ -1158,6 +1158,55 @@ async function dashboardRoutes(request, env, url) {
         "SELECT COUNT(*) as count FROM messages WHERE media_url IS NOT NULL AND media_url NOT LIKE 'gdrive:%'"
       ).first() || { count: 0 };
       return json({ ok: true, migrated: count, remaining });
+    }
+    case "GET /api/r2/status": {
+      const list = await env.BUCKET.list({ limit: 100 });
+      const mediaFiles = list.objects.filter((o) => o.key !== SESSION_KEY);
+      const totalBytes = mediaFiles.reduce((acc, o) => acc + o.size, 0);
+      return json({
+        ok: true,
+        mediaCount: mediaFiles.length,
+        totalBytes,
+        files: mediaFiles.map((o) => ({ key: o.key, size: o.size, uploaded: o.uploaded })),
+        sessionPreserved: list.objects.some((o) => o.key === SESSION_KEY)
+      });
+    }
+    case "POST /api/media/move-r2-to-gdrive": {
+      let movedCount = 0;
+      let truncated = true;
+      let cursor = void 0;
+      const movedFiles = [];
+      while (truncated) {
+        const list = await env.BUCKET.list({ cursor, prefix: "media/", limit: 20 });
+        const mediaObjects = list.objects;
+        for (const obj of mediaObjects) {
+          try {
+            const r2Item = await env.BUCKET.get(obj.key);
+            if (r2Item) {
+              const buf = await r2Item.arrayBuffer();
+              const mime = r2Item.httpMetadata?.contentType || "application/octet-stream";
+              const filename = obj.key.split("/").pop() || `media_file_${Date.now()}`;
+              const gdriveRes = await uploadToGoogleDrive(env, filename, mime, buf);
+              if (gdriveRes?.id) {
+                await env.BUCKET.delete(obj.key).catch(() => {
+                });
+                movedCount++;
+                movedFiles.push(obj.key);
+              }
+            }
+          } catch (err) {
+            console.error("Failed moving object to Google Drive:", obj.key, err);
+          }
+        }
+        const remainingList = await env.BUCKET.list({ prefix: "media/", limit: 1 });
+        const remainingCount = remainingList.objects.length;
+        return json({
+          ok: true,
+          batchMoved: movedCount,
+          hasMore: remainingCount > 0,
+          movedFiles
+        });
+      }
     }
     case "POST /api/media/purge-r2": {
       let totalDeleted = 0;
